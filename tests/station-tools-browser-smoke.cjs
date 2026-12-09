@@ -19,6 +19,14 @@ const {chromium}=require('playwright');
   await page.locator('#generate').click();await page.waitForSelector('#printPdf');
   // Inspect actual application state, not a synthetic second implementation.
   const group=await page.evaluate(()=>selectedGroup);assert.equal(group.lines.length,3);assert.equal(group.lines.find(x=>x.number==='100').stopIds.length,2);
+  const railLabels=await page.evaluate(()=>{
+   const testLines=[{number:'רכבת 17118',routeId:'train',stopId:'origin',routeName:'יצחק נבון → נתב״ג'},
+                    {number:'רק״ל 1',routeId:'tram',stopId:'hadassah',routeName:'הדסה → נווה יעקב'}];
+   cache.set(testLines[0].number,{routes:[{id:'train',mode:'rail'}]});
+   cache.set(testLines[1].number,{routes:[{id:'tram',mode:'light_rail'}]});
+   return [...makeLineLegend(testLines,true).values()].map(item=>item.label);
+  });
+  assert.deepEqual(railLabels,['ר1','ק1'],'Rail badges fit the compact PDF layout');
   await page.route('**/assets/pdf/LuzSans-Regular.ttf',r=>r.fulfill({status:503,body:'temporary'}));await page.locator('#printPdf').click();await page.waitForFunction(()=>document.querySelector('#pdfStatus').textContent.includes('לא ניתן'));assert.equal(await page.locator('#printPdf').isEnabled(),true);
   await page.unroute('**/assets/pdf/LuzSans-Regular.ttf');
   const downloadPromise=page.waitForEvent('download');await page.locator('#printPdf').click();const download=await downloadPromise;const file=path.join(root,'browser.pdf');await download.saveAs(file);assert.equal(fs.readFileSync(file).subarray(0,5).toString(),'%PDF-');

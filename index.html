@@ -886,14 +886,18 @@ function colorizeLineLegend(legend){
 function lineBadge(label,colors){
  return '<strong class="line-number color-line" style="'+lineColorStyles(colors)+'">'+safe(label)+'</strong>';
 }
-function makeLineLegend(lines){
- const counts=new Map(),legend=new Map();
+function makeLineLegend(lines,compact=false){
+ const counts=new Map(),legend=new Map();let rail=0,lightRail=0;
  for(const line of lines){
   const key=String(line.number),identity=key+"\u001f"+line.routeId+"\u001f"+line.stopId;
   if(legend.has(identity))continue;
   const ordinal=counts.get(key)||0;counts.set(key,ordinal+1);
   const currentRoute=cache.get(line.number)?.routes.find(route=>route.id===line.routeId);
-  legend.set(identity,{label:key+(ordinal?" ("+duplicateSuffix(ordinal)+")":""),route:line.routeName,stop:line.stopName,agency:currentRoute?.agency||line.agency||"",agencyId:currentRoute?.agencyId||line.agencyId||"",number:key,routeId:line.routeId,stopId:line.stopId});
+  let label=key+(ordinal?" ("+duplicateSuffix(ordinal)+")":"");
+  if(compact&&currentRoute?.mode==='rail')label='ר'+(++rail);
+  if(compact&&currentRoute?.mode==='light_rail')label='ק'+(++lightRail);
+  const route=compact&&currentRoute?.mode==='light_rail'?key+' · '+line.routeName:line.routeName;
+  legend.set(identity,{label,route,stop:line.stopName,agency:currentRoute?.agency||line.agency||"",agencyId:currentRoute?.agencyId||line.agencyId||"",number:key,routeId:line.routeId,stopId:line.stopId});
  }
  return legend;
 }
@@ -1038,7 +1042,7 @@ async function printSelected(index){
  const status=$("pdfStatus");status.textContent="יוצר קובץ PDF…";
  try{
   const list=structuredClone(index===null?generated:[generated[index]]),allDates=timetableDates(list);
-  const legend=colorizeLineLegend(makeLineLegend(selectedGroup.lines));
+  const legend=colorizeLineLegend(makeLineLegend(selectedGroup.lines,true));
   const model={title:"לו״ז מייקר — "+selectedGroup.name,legend:[...legend.entries()].map(([key,item])=>({...item,key})),timetables:list.map(item=>({title:item.alias+" — "+dateListDisplay(item.dates,allDates),rows:item.rows.map(row=>({...row,key:legendIdentity(row.line,row.routeId,row.stopId),label:labeledLine(row,legend),time:timeString(row.min)}))}))};
   const name=(selectedGroup.name+(index===null?"":" — "+list[0].alias)).replace(/[\\/:*?"<>|\u0000-\u001f]/g,'_');
   const doc=await LuzPDF.create(model);await doc.save(name+'.pdf',{returnPromise:true});status.textContent="קובץ ה־PDF נוצר והורד."+(doc.luzUnsupportedCharacters?.length?" סמלים שאינם נתמכים בגופן הוחלפו בריבוע.":"");
