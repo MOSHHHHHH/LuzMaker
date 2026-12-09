@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build compact, date-aware bus schedules for LZM Maker from the official Israeli GTFS ZIP.
+"""Build compact, date-aware transit schedules for LZM Maker from the official Israeli GTFS ZIP.
 
 The displayed transport day is 03:00 through 02:59:59 the following calendar day.
 Output clock minutes run from 180 (03:00) through 1619 (02:59 next day).
@@ -91,18 +91,24 @@ def build(zip_path, out, start):
         } for r in rows(zf, "agency.txt")}
         routes = {}
         by_line = defaultdict(set)
+        rail_routes = {}
         for r in rows(zf, "routes.txt"):
-            if r.get("route_type") != "3":
-                continue
             rid = r["route_id"]
+            mode = {"3": "bus", "0": "light_rail"}.get(r.get("route_type"))
+            if r.get("route_type") == "2":
+                rail_routes[rid] = r
+            if mode is None:
+                continue
             number = r.get("route_short_name", "").strip()
             if not number:
                 continue
-            routes[rid] = (number, r.get("route_long_name", "").strip(), agencies.get(r.get("agency_id", ""), {}).get("name", ""), r.get("agency_id", ""), r.get("route_desc", ""))
+            if mode == "light_rail":
+                number = f"רק״ל {number}"
+            routes[rid] = (number, r.get("route_long_name", "").strip(), agencies.get(r.get("agency_id", ""), {}).get("name", ""), r.get("agency_id", ""), r.get("route_desc", ""), mode)
             by_line[number].add(rid)
         if not routes:
             raise ValueError("No bus routes found")
-        print("Bus routes:", len(routes), "line numbers:", len(by_line), flush=True)
+        print("Bus and light rail routes:", len(routes), "line numbers:", len(by_line), flush=True)
 
         service_masks = defaultdict(int)
         weekdays = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
@@ -132,17 +138,25 @@ def build(zip_path, out, start):
         # Variants are split by route and direction to avoid mixing opposite journeys.
         trip_index = {}
         variants = {}
+        rail_trips = {}
         for r in rows(zf, "trips.txt"):
             rid = r.get("route_id")
-            if rid not in routes:
-                continue
             mask = service_masks.get(r.get("service_id", ""), 0)
             if not mask:
+                continue
+            if rid in rail_routes:
+                source = rail_routes[rid]
+                rail_trips[r["trip_id"]] = {
+                    "serviceMask": mask, "agencyId": source["agency_id"],
+                    "headsign": r.get("trip_headsign", ""), "stops": [],
+                }
+                continue
+            if rid not in routes:
                 continue
             direction = r.get("direction_id", "")
             key = (rid, direction)
             if key not in variants:
-                number, long_name, agency, agency_id, route_desc = routes[rid]
+                number, long_name, agency, agency_id, route_desc, mode = routes[rid]
                 identity = "\x1f".join((rid, direction))
                 identifier = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:16]
                 title = long_name or r.get("trip_headsign", "") or number
@@ -153,7 +167,7 @@ def build(zip_path, out, start):
                 variants[key] = {
                     "id": identifier, "name": title, "agency": agency, "agencyId": agency_id,
                     "alternative": alternative, "route_desc": route_desc, "direction": direction,
-                    "line": number,
+                    "line": number, "mode": mode, "gtfsRouteId": rid,
                     "stops": {}, "t": defaultdict(lambda: defaultdict(list))
                 }
             trip_index[r["trip_id"]] = (key, mask)
@@ -167,6 +181,17 @@ def build(zip_path, out, start):
             stop_meta[r["stop_id"]] = (r.get("stop_code") or r["stop_id"], r.get("stop_name", "תחנה לא ידועה"), r.get("stop_lat"), r.get("stop_lon"), city_from_description(r.get("stop_desc", "")))
         processed = 0
         for r in rows(zf, "stop_times.txt"):
+            rail = rail_trips.get(r.get("trip_id"))
+            if rail is not None:
+                stop_id = r["stop_id"]
+                if stop_id in stop_meta:
+                    rail["stops"].append([
+                        int(r["stop_sequence"]), stop_id,
+                        minute(r["arrival_time"]) if r.get("arrival_time") else None,
+                        minute(r["departure_time"]) if r.get("departure_time") else None,
+                        r.get("pickup_type") or "0", r.get("drop_off_type") or "0",
+                    ])
+                continue
             info = trip_index.get(r.get("trip_id"))
             if not info or r.get("pickup_type") == "1":
                 continue
@@ -212,17 +237,21 @@ def build(zip_path, out, start):
             }
             line_variants[variant["line"]].append({
                 "id": variant["id"], "name": variant["name"], "agency": variant["agency"], "agencyId": variant["agencyId"],
-                "alternative": variant["alternative"], "route_desc": variant["route_desc"], "direction": variant["direction"],
+                "mode": variant["mode"], "gtfsRouteId": variant["gtfsRouteId"], "alternative": variant["alternative"], "route_desc": variant["route_desc"], "direction": variant["direction"],
                 "stops": stops, "t": trip_sets
             })
         actual_lines = []
         station_routes = defaultdict(list)
         updated = datetime.now(ZoneInfo("Asia/Jerusalem")).isoformat(timespec="seconds")
         total_bytes = 0
+        release = hashlib.sha256(f"{start}/{updated}/{time.time_ns()}".encode()).hexdigest()[:24]
+        rail_file = write_rail(output_tmp / "data", rail_trips, stop_meta, agencies, start, release,
+                               line_variants)
+        transport_modes = defaultdict(set)
         for line, entries in sorted(line_variants.items()):
             # Do not use untrusted line numbers as filesystem paths.
             filename = hashlib.sha256(line.encode("utf-8")).hexdigest()[:20] + ".json"
-            payload = json.dumps({"routes": entries}, ensure_ascii=False, separators=(",", ":"))
+            payload = json.dumps({"routes": entries, "releaseId": release}, ensure_ascii=False, separators=(",", ":"))
             path = output_tmp / "data" / "lines" / filename
             path.write_text(payload, encoding="utf-8")
             total_bytes += path.stat().st_size
@@ -231,11 +260,12 @@ def build(zip_path, out, start):
                 for stop in variant['stops']:
                     # Only boardable stops with actual service in the published
                     # window reached this export; use the public stop code.
+                    transport_modes[stop["code"]].add(variant["mode"])
                     station_routes[stop['code']].append([
                         line, variant['id'], variant['name'], variant['agencyId'],
-                        variant['agency'], stop['id'], stop['name'], variant['alternative'], variant['route_desc'], variant['direction']
+                        variant['agency'], stop['id'], stop['name'], variant.get('alternative', ''), variant.get('route_desc', ''), variant.get('direction', ''), [stop['id']]
                     ])
-        station_count = write_directory(output_tmp/'data',stop_meta,station_routes,start.isoformat(),updated)
+        station_count = write_directory(output_tmp/'data',stop_meta,station_routes,start.isoformat(),updated,release,transport_modes)
         print('Station lookup:',station_count,'stations;',sum(len(v) for v in station_routes.values()),'route/stop choices',flush=True)
         # The official GTFS agency_url is the sole image discovery source.
         # Publish only agencies that actually appear in timetable variants.
@@ -247,7 +277,8 @@ def build(zip_path, out, start):
         )
         metadata = {
             "format": 2, "source": URL, "start": start.isoformat(),
-            "days": DAYS, "dayStarts": "03:00",
+            "days": DAYS, "dayStarts": "03:00", "releaseId": release,
+            "end": (start + timedelta(days=DAYS - 1)).isoformat(), "railTrips": rail_file,
             "updated": updated, "stationIndex": 1, "stations": station_count,
             "lines": actual_lines, "routeVariants": len(variants)
         }
@@ -260,6 +291,53 @@ def build(zip_path, out, start):
     if out.exists():
         shutil.rmtree(out)
     os.replace(output_tmp, out)
+
+
+def write_rail(data_dir, trips, stops, agencies, start, release, lines):
+    """Index eligible ordered pairs without copying train stop times."""
+    origins = defaultdict(lambda: defaultdict(list))
+    for trip_id, trip in trips.items():
+        trip["stops"].sort()
+        if trip["stops"]:
+            trip["finalStop"] = stops[trip["stops"][-1][1]][1]
+        for i, (_, origin, _, departure, pickup, _) in enumerate(trip["stops"]):
+            if pickup == "1" or departure is None:
+                continue
+            shift = (departure - 180) // 1440
+            mask = ((trip["serviceMask"] << shift) if shift >= 0
+                    else (trip["serviceMask"] >> -shift)) >> OFFSET & ALL_DAYS
+            if not mask:
+                continue
+            for j in range(i + 1, len(trip["stops"])):
+                _, destination, arrival, _, _, dropoff = trip["stops"][j]
+                if (destination != origin and dropoff != "1" and arrival is not None
+                        and arrival >= departure):
+                    origins[origin][destination].append([trip_id, i, j])
+    if not origins:
+        return None
+    referenced = {trip_id for targets in origins.values() for refs in targets.values()
+                  for trip_id, _, _ in refs}
+    filename = f"rail-trips-{release}.json"
+    payload = {"releaseId": release, "serviceStart": (start - timedelta(days=OFFSET)).isoformat(),
+               "serviceOffset": OFFSET, "trips": {key: trips[key] for key in sorted(referenced)}}
+    (data_dir / filename).write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                                     encoding="utf-8")
+    for origin, targets in origins.items():
+        code, origin_name = stops[origin][:2]
+        line = f"רכבת {code}"
+        for destination, refs in sorted(targets.items()):
+            destination_name = stops[destination][1]
+            agency_id = trips[refs[0][0]]["agencyId"]
+            identity = hashlib.sha256(f"{origin}\x1f{destination}".encode()).hexdigest()[:20]
+            lines[line].append({
+                "id": identity, "name": f"{origin_name} → {destination_name}",
+                "origin": origin_name, "destination": destination_name,
+                "agency": agencies.get(agency_id, {}).get("name", ""), "agencyId": agency_id,
+                "mode": "rail", "stops": [{"id": origin, "name": origin_name, "code": code}],
+                "destinationStopId": destination, "destinationStopCode": stops[destination][0],
+                "journeys": refs,
+            })
+    return filename
 
 
 def main():

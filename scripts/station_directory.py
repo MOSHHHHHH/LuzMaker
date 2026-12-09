@@ -56,7 +56,7 @@ def neighbours(stations,radius=RADIUS_METRES):
     return result
 
 
-def write_directory(data_dir,stops,route_choices,start,updated):
+def write_directory(data_dir,stops,route_choices,start,updated,release=None,modes=None):
     stations={}
     for source in stops.values():
         code,name,lat,lon=source[:4];city=source[4] if len(source)>4 else ''
@@ -81,9 +81,16 @@ def write_directory(data_dir,stops,route_choices,start,updated):
         payload={'code':code,'name':row['name'],'city':row['city'],'location':row['point'],'nearby':nearby[code],
                  'radiusMetres':RADIUS_METRES,'start':start,'updated':updated,
                  'routes':sorted(choices.values(),key=lambda x:(x[0],x[1],x[5]))}
+        if release:
+            payload['releaseId']=release
+            payload['modes']=sorted((modes or {}).get(code, ()))
         name=hashlib.sha256(code.encode()).hexdigest()[:20]+'.json'
         (directory/name).write_text(json.dumps(payload,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
     cities=sorted({row['city'] for row in stations.values()});city_ids={city:i for i,city in enumerate(cities)}
     search={'updated':updated,'cities':cities,'stops':[[code,row['name'],city_ids[row['city']]] for code,row in sorted(stations.items())]}
+    if release:
+        search['releaseId']=release
+        search['stops']=[[*item,stations[item[0]]['point'],sorted((modes or {}).get(item[0], ()))]
+                         for item in search['stops']]
     (data_dir/'station-search.json').write_text(json.dumps(search,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
     return len(stations)

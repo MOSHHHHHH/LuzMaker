@@ -434,6 +434,18 @@ async function init(){
  renderGroups();
  for(const btn of document.querySelectorAll("[data-calendar]"))btn.setAttribute("aria-pressed",String(btn.dataset.calendar===calendarView));
 }
+let railTrips;
+async function loadRailTrips(){
+ if(!railTrips){
+  railTrips=fetch('./data/'+encodeURIComponent(catalog.railTrips),{cache:'no-store'}).then(async response=>{
+   if(!response.ok)throw Error('לא ניתן לטעון נסיעות רכבת');
+   const data=await response.json();
+   if(data.releaseId!==catalog.releaseId)throw Error('נתוני הרכבת עודכנו. רעננו את העמוד.');
+   return data;
+  }).catch(error=>{railTrips=null;throw error});
+ }
+ return railTrips;
+}
 async function getLine(n){
  if(cache.has(n))return cache.get(n);
  const hit=catalog.lines.find(x=>x[0]===n);
@@ -442,6 +454,23 @@ async function getLine(n){
  if(!response.ok)throw Error("לא ניתן לטעון נתונים לקו "+n);
  const data=await response.json();
  if(!Array.isArray(data.routes))throw Error("קובץ נתונים לא תקין");
+ if(catalog.releaseId&&data.releaseId!==catalog.releaseId)throw Error('נתוני הקו עודכנו. רעננו את העמוד.');
+ if(data.routes.some(route=>route.mode==='rail')){
+  const {trips,serviceOffset}=await loadRailTrips();
+  for(const route of data.routes){
+   const times=new Map();
+   for(const [id,origin] of route.journeys){
+    const trip=trips[id],departure=trip.stops[origin][3];
+    const shift=Math.floor((departure-180)/1440);
+    const shifted=shift<0?trip.serviceMask>>>-shift:trip.serviceMask<<shift;
+    const mask=(shifted>>>serviceOffset)&((1<<catalog.days)-1);
+    if(!mask)continue;
+    if(!times.has(mask))times.set(mask,new Set());
+    times.get(mask).add(departure-shift*1440);
+   }
+   route.t={[route.stops[0].id]:Array.from(times,([mask,minutes])=>[mask,...Array.from(minutes).sort((a,b)=>a-b)])};
+  }
+ }
  cache.set(n,data);
  return data;
 }
@@ -558,7 +587,7 @@ let searchDirectory=null,searchRequest=0,searchTimer,searchMatches=[],searchActi
 function searchNormal(value){return String(value).normalize('NFKD').replace(/\p{M}/gu,'').replace(/[״׳'".,/\\-]/g,' ').replace(/(^|\s)(?:תחנה|תחנת|ת)(?=\s|$)/g,' ').replace(/\s+/g,' ').trim().toLocaleLowerCase('he')}
 function closeGroupSuggestions(){searchMatches=[];searchActive=-1;$("groupSuggestions").hidden=true;$("groupSearch").setAttribute('aria-expanded','false');$("groupSearch").removeAttribute?.('aria-activedescendant')}
 function resetUnifiedSearch(){searchRequest++;selectedStation=null;stationRoutes=[];$("groupSearch").value='';$("groupSearchStatus").textContent='';$("searchSelection").classList.add('hidden');closeGroupSuggestions()}
-async function directory(){if(!searchDirectory)searchDirectory=fetch('./data/station-search.json',{cache:'no-store'}).then(async r=>{if(!r.ok)throw Error('לא ניתן לטעון תחנות. נסו שוב.');const data=await r.json();if(!Array.isArray(data.stops))throw Error('נתוני תחנות אינם תקינים.');return data}).catch(e=>{searchDirectory=null;throw e});return searchDirectory}
+async function directory(){if(!searchDirectory)searchDirectory=fetch('./data/station-search.json',{cache:'no-store'}).then(async r=>{if(!r.ok)throw Error('לא ניתן לטעון תחנות. נסו שוב.');const data=await r.json();if(!Array.isArray(data.stops))throw Error('נתוני תחנות אינם תקינים.');if(catalog.releaseId&&data.releaseId!==catalog.releaseId)throw Error('נתוני התחנות עודכנו. רעננו את העמוד.');return data}).catch(e=>{searchDirectory=null;throw e});return searchDirectory}
 async function searchGroup(){
  const query=$("groupSearch").value.trim(),request=++searchRequest;closeGroupSuggestions();if(!query)return;
  $("groupSearchStatus").textContent='מחפש…';
@@ -566,13 +595,13 @@ async function searchGroup(){
  try{
   const data=await directory();if(request!==searchRequest||$("groupSearch").value.trim()!==query)return;
   const terms=searchNormal(query).split(' ').filter(Boolean);if(!terms.length){paintGroupMatches(lines);$("groupSearchStatus").textContent='הוסיפו שם תחנה או עיר כדי למקד את החיפוש.';return}
-  const stops=query.length<2?[]:data.stops.filter(row=>numeric?row[0].startsWith(query):terms.every(t=>searchNormal(row[1]+' '+(data.cities?.[row[2]]||'')).includes(t))).sort((a,b)=>(a[0]===query?-1:0)-(b[0]===query?-1:0)).slice(0,20).map(row=>({kind:'station',code:row[0],name:row[1],city:data.cities?.[row[2]]||''}));
+  const stops=query.length<2?[]:data.stops.filter(row=>numeric?row[0].startsWith(query):terms.every(t=>searchNormal(row[1]+' '+(data.cities?.[row[2]]||'')).includes(t))).sort((a,b)=>(a[0]===query?-1:0)-(b[0]===query?-1:0)).slice(0,20).map(row=>({kind:'station',code:row[0],name:row[1],city:data.cities?.[row[2]]||'',modes:row[4]||[]}));
   paintGroupMatches([...lines.slice(0,18),...stops]);
  }catch(error){if(request!==searchRequest)return;if(lines.length){paintGroupMatches(lines.slice(0,18));$("groupSearchStatus").textContent='חיפוש תחנות אינו זמין; מוצגים קווים בלבד.'}else $("groupSearchStatus").textContent=error.message}
 }
 function paintGroupMatches(matches){
  searchMatches=matches;const box=$("groupSuggestions");box.replaceChildren();
- for(const [i,row] of matches.entries()){const li=document.createElement('li');li.setAttribute('role','presentation');const b=document.createElement('button');b.type='button';b.id='group-option-'+i;b.setAttribute('role','option');b.setAttribute('aria-selected','false');b.textContent=row.kind==='line'?'קו '+row.number:row.name;const small=document.createElement('small');small.textContent=row.kind==='line'?'קו · בחרו מסלול ותחנה':'תחנה '+row.code+(row.city?' · '+row.city:'');b.append(small);b.onclick=()=>selectGroupMatch(i);li.append(b);box.append(li)}
+ for(const [i,row] of matches.entries()){const li=document.createElement('li');li.setAttribute('role','presentation');const b=document.createElement('button');b.type='button';b.id='group-option-'+i;b.setAttribute('role','option');b.setAttribute('aria-selected','false');b.textContent=row.kind==='line'?'קו '+row.number:row.name;const small=document.createElement('small');small.textContent=row.kind==='line'?'קו · בחרו מסלול ותחנה':'תחנה '+row.code+(row.city?' · '+row.city:'')+(row.modes?.includes('rail')?' · רכבת ישראל':'')+(row.modes?.includes('light_rail')?' · רכבת קלה':'');b.append(small);b.onclick=()=>selectGroupMatch(i);li.append(b);box.append(li)}
  box.hidden=!matches.length;$("groupSearch").setAttribute('aria-expanded',String(!!matches.length));$("groupSearchStatus").textContent=matches.length?'בחרו קו או תחנה מהרשימה. הוסיפו עיר או ספרות למיקוד.':'לא נמצאו תוצאות. נסו מספר או חלק אחר משם התחנה.';
 }
 async function selectGroupMatch(i){
@@ -584,7 +613,7 @@ async function selectGroupMatch(i){
  try{
   const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(match.code));const name=Array.from(new Uint8Array(bytes)).map(v=>v.toString(16).padStart(2,'0')).join('').slice(0,20);
   const response=await fetch('./data/stations/'+name+'.json',{cache:'no-store'});if(!response.ok)throw Error('לא ניתן לטעון מסלולים לתחנה. נסו לבחור שוב.');const data=await response.json();
-  if(request!==searchRequest)return;if(data.code!==match.code||data.updated!==catalog.updated||data.start!==catalog.start)throw Error('נתוני התחנה עודכנו. רעננו את העמוד.');
+  if(request!==searchRequest)return;if(data.code!==match.code||data.updated!==catalog.updated||data.start!==catalog.start||(catalog.releaseId&&data.releaseId!==catalog.releaseId))throw Error('נתוני התחנה עודכנו. רעננו את העמוד.');
   const numbers=[...new Set(data.routes.map(r=>r[0]))],loaded=[];
   for(let n=0;n<numbers.length;n+=4){if(request!==searchRequest)return;loaded.push(...await Promise.all(numbers.slice(n,n+4).map(async number=>({number,data:await getLine(number)}))))}
   if(request!==searchRequest)return;
