@@ -15,7 +15,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  calendar:
+    uses: ./.github/workflows/calendar.yml
+
   freshness:
+    needs: calendar
+    if: needs.calendar.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

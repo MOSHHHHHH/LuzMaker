@@ -16,7 +16,12 @@ concurrency:
   group: station-change-history
   cancel-in-progress: false
 jobs:
+  calendar:
+    uses: ./.github/workflows/calendar.yml
+
   changes:
+    needs: calendar
+    if: needs.calendar.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:

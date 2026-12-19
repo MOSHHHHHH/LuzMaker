@@ -1,0 +1,63 @@
+name: Check Shabbat and Yom Tov
+on:
+  workflow_call:
+    outputs:
+      allowed:
+        value: ${{ jobs.calendar.outputs.allowed }}
+
+permissions: {}
+jobs:
+  calendar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      allowed: ${{ steps.check.outputs.allowed }}
+    steps:
+      - id: check
+        name: Check Jerusalem candle lighting and Havdalah (Hebcal)
+        shell: python
+        run: |
+          import json
+          import os
+          import time
+          from datetime import datetime, timedelta
+          from urllib.request import urlopen
+          from zoneinfo import ZoneInfo
+
+          israel = ZoneInfo("Asia/Jerusalem")
+
+          def allowed_now(data, now):
+              if data["location"]["geonameid"] != 281184:
+                  raise ValueError("Unexpected Hebcal location")
+              events = sorted(
+                  (datetime.fromisoformat(item["date"]), item["category"])
+                  for item in data["items"]
+                  if item["category"] in ("candles", "havdalah")
+              )
+              # Consecutive holy days can have several candle lightings before Havdalah.
+              previous = max(event for event in events if event[0] <= now)
+              following = min(event for event in events if event[0] > now)
+              print("Hebcal Jerusalem:", previous, now, following)
+              return previous[1] == "havdalah" and following[1] == "candles"
+
+          today = datetime.now(israel).date()
+          span = timedelta(days=10)
+          url = ("https://www.hebcal.com/hebcal?v=1&cfg=json&geo=geoname"
+                 "&geonameid=281184&i=on&c=on&maj=on"
+                 f"&start={today-span}&end={today+span}")
+          allowed = False
+          for attempt in range(3):
+              try:
+                  with urlopen(url, timeout=15) as response:
+                      allowed = allowed_now(json.load(response), datetime.now(israel))
+                  break
+              except (OSError, ValueError, KeyError, TypeError) as error:
+                  print("Calendar check failed:", error)
+                  if attempt == 2:
+                      print("::warning::Cannot verify Hebcal times. Skipping work.")
+                  else:
+                      time.sleep(3)
+          if not allowed:
+              print("Skipping work for Shabbat, Yom Tov or unverified times.")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"allowed={str(allowed).lower()}", file=output)

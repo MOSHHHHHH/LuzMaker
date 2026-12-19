@@ -29,7 +29,12 @@ permissions:
   contents: read
 
 jobs:
+  calendar:
+    uses: ./.github/workflows/calendar.yml
+
   verify:
+    needs: calendar
+    if: needs.calendar.outputs.allowed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
